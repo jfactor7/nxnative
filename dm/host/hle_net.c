@@ -19,6 +19,15 @@ int dm_net_mode(void) {
     if (e && *e && strcmp(e, "off") && m == DM_NET_OFF) LOG("[RED] net: DM_NET=%s is not off, local, lan or online; networking stays off", e);
     atomic_store(&mode, m); return m;
 }
+int dm_ldn_mitm(void) {
+    static _Atomic int mitm = -1;
+    int m = atomic_load(&mitm);
+    if (m >= 0) return m;
+    const char *e = getenv("DM_LDN_MODE");
+    m = e && !strcmp(e, "mitm");
+    if (e && *e && !m && strcmp(e, "dm")) LOG("[RED] ldn: DM_LDN_MODE=%s is not dm or mitm; using dm", e);
+    atomic_store(&mitm, m); return m;
+}
 HLE_FORCE("_ZN2nn4nifm10InitializeEv", "connects to the nifm network management service; offline (cut)", Result, h_nifm_Initialize, void) { return RES_OK; }
 // The request is asynchronous on Horizon: SubmitNetworkRequest only hands it to the nifm service, and IsNetworkRequestOnHold stays true until the service has evaluated it, so a query
 // right after the submission finds it on hold. Pikmin 4 (Unreal Engine 4.26, main+0x203f3b0) relies on that: it starts its BCAT thread, whose Run (main+0x203f510) sets its status
@@ -34,8 +43,8 @@ static _Atomic int g_nifm_submitted;   // DM_NETWORK=lan: a request is pending, 
 // Local network mode (SetLocalNetworkMode(true), as games ask before local wireless) is a request for no internet: the request is accepted while DM_NET turns local wireless on.
 // Offline, any other request settles as unavailable, the console offline
 static _Atomic int g_nifm_local, g_nifm_up;
-static int nifm_accept(void) { return atomic_load(&g_nifm_local) && dm_net_mode() != DM_NET_OFF; }
-HLE_FORCE("_ZN2nn4nifm19SetLocalNetworkModeEb", "local network mode: a request for local wireless, accepted while DM_NET turns it on", void, h_nifm_LocalMode, unsigned on) { atomic_store(&g_nifm_local, on & 1); }
+static int nifm_accept(void) { return atomic_load(&g_nifm_local) && (dm_net_mode() != DM_NET_OFF || dm_ldn_mitm()); }
+HLE_FORCE("_ZN2nn4nifm19SetLocalNetworkModeEb", "local network mode: a request for local wireless, accepted while DM_NET or DM_LDN_MODE=mitm turns it on", void, h_nifm_LocalMode, unsigned on) { atomic_store(&g_nifm_local, on & 1); }
 HLE_FORCE("_ZN2nn4nifm20SubmitNetworkRequestEv", "the request is on hold for the first query, then settles: unavailable offline, available for local network mode while DM_NET is on, the interface's state in network mode", void, h_nifm_Submit, void) {
     if (dm_net_enabled()) atomic_store(&g_nifm_submitted, 1);
     atomic_store(&g_nifm_up, nifm_accept()); atomic_store(&g_nifm_hold, 1);

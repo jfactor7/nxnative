@@ -7,6 +7,13 @@
 //   data       the game's datagrams in the subnet, which hle_net.c hands to this node's link: a station sends them to the access point, which delivers its own and forwards
 //              the others (a star, as the access point is on Horizon)
 // The node is the whole state machine (none, initialized, access point, network created, station, connected), so t_ldn runs an access point and stations in one process.
+// DM_LDN_MODE=mitm speaks ldn_mitm's protocol instead (the one Ryujinx's "ldn_mitm" mode and a Switch running the ldn_mitm module use), beside ours, so a copy here plays with them
+// on one network. The game's sockets are then the Mac's own (DM_NETWORK=lan, hle_net_backend.c) on its real address, as on those, and this file carries only the network:
+//   scan       a station broadcasts Scan to the subnet's broadcast address and DM_LDN_PEERS, port 11452; an access point answers with ScanResponse (its NetworkInfo)
+//   join       a station opens TCP to the access point's address, port 11452, and sends Connect (its NodeInfo); the access point answers every station with SyncNetwork
+//              (NetworkInfo) whenever the table changes; closing the connection is leaving (or being sent away, or the network ending)
+// Each packet has a 12-byte header (magic 0x11451400, type, compressed, length, uncompressed length); a compressed body codes each run of zeros as 0 and how many more follow.
+// The protocol has no passphrase, version check or reason: those are not checked, and a station that is turned away or loses the network sees the connection close.
 #include "hle.h"
 #include "hle_net.h"
 #include <arpa/inet.h>
@@ -17,6 +24,8 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -74,6 +83,15 @@ typedef struct { uint32_t result; uint8_t node, r[3]; ldn_info info; } ldn_m_rep
 typedef struct { uint32_t src, dst; uint16_t sport, dport; } ldn_m_data;
 #define LDN_DGRAM_MAX 65536
 
+// ldn_mitm's wire (DM_LDN_MODE=mitm)
+#define LM_MAGIC 0x11451400u
+#define LM_PORT 11452
+#define LM_BUF 2048                // the largest packet either side takes, header included
+enum { LM_SCAN, LM_SCAN_RESP, LM_CONNECT, LM_SYNC };
+typedef struct { uint32_t magic; uint8_t type, compressed; uint16_t length, expanded; uint8_t r[2]; } lm_hdr;
+_Static_assert(sizeof(lm_hdr) == 12, "ldn_mitm's header");
+typedef struct { int fd; size_t len; uint8_t buf[LM_BUF]; } lm_conn;
+
 typedef struct ldn_node ldn_node;
 struct ldn_node {
     pthread_mutex_t m; pthread_cond_t c;
@@ -98,7 +116,14 @@ struct ldn_node {
     void (*link_down)(ldn_node *);
     void (*deliver)(ldn_node *, uint32_t src, uint16_t sport, uint32_t dst, uint16_t dport, const void *data, size_t size);
     void *user;
+    // ldn_mitm mode: this Mac's address and mask on the network (host order), the access point's listening socket and the TCP connections (access point: one per
+    // station's slot; station: conn[0] to the access point). gen counts sockets opened and closed, so the receive thread drops a poll whose descriptors changed under it
+    int mitm; uint32_t lan_ip, lan_mask; int (*ipconfig)(ldn_node *, uint32_t *ip, uint32_t *mask);
+    int listener; lm_conn conn[8]; unsigned gen;
 };
+static void lm_sync(ldn_node *n);
+static void lm_close(ldn_node *n, int i);
+static void lm_close_ap(ldn_node *n);
 
 static uint64_t ldn_now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
 static const char *ldn_state_name(int s) {
@@ -131,7 +156,7 @@ static void ldn_unlock(ldn_node *n) {
 static void ldn_send(ldn_node *n, const struct sockaddr_in *to, int type, const uint8_t session[16], const void *body, size_t size) {
     uint8_t buf[sizeof(ldn_hdr) + sizeof(ldn_m_reply)]; ldn_hdr h = {LDN_MAGIC, LDN_WIRE, (uint8_t)type, 0, {0}};
     if (session) memcpy(h.session, session, 16);
-    if (size > sizeof buf - sizeof h) return;
+    if (n->mitm || size > sizeof buf - sizeof h) return;
     memcpy(buf, &h, sizeof h); if (size) memcpy(buf + sizeof h, body, size);
     if (n->ctl >= 0) sendto(n->ctl, buf, sizeof h + size, 0, (const struct sockaddr *)to, sizeof *to);
 }
@@ -144,17 +169,20 @@ static void ldn_ap_publish(ldn_node *n) {   // the table or the advertised data 
     n->info.ldn.adv_size = n->adv_size; memset(n->info.ldn.adv, 0, sizeof n->info.ldn.adv); memcpy(n->info.ldn.adv, n->adv, n->adv_size);
     n->info.ldn.accept = n->accept;
     for (int i = 1; i < 8; i++) if (n->info.ldn.nodes[i].connected) ldn_send(n, &n->to[i], M_INFO, n->info.id.session, &n->info, sizeof n->info);
+    if (n->mitm) lm_sync(n);
     n->notify = 1;
 }
 static void ldn_ap_drop(ldn_node *n, int i, int tell, int why) {   // a station leaves, is rejected or goes silent
     if (!n->info.ldn.nodes[i].connected) return;
     LOG("ldn: node %d (%.33s) left the network (reason %d)", i, n->info.ldn.nodes[i].user, why);
     if (tell) { uint32_t w = (uint32_t)why; ldn_send(n, &n->to[i], M_DESTROY, n->info.id.session, &w, sizeof w); }
+    if (n->mitm) lm_close(n, i);   // ldn_mitm: the station sees its connection close
     memset(&n->info.ldn.nodes[i], 0, sizeof n->info.ldn.nodes[i]); n->info.ldn.nodes[i].id = (uint8_t)i;
     n->updates[i] |= 2; ldn_ap_publish(n);
 }
 static void ldn_ap_teardown(ldn_node *n, int why) {   // DestroyNetwork, CloseAccessPoint, Finalize
     for (int i = 1; i < 8; i++) if (n->info.ldn.nodes[i].connected) { uint32_t w = (uint32_t)why; ldn_send(n, &n->to[i], M_DESTROY, n->info.id.session, &w, sizeof w); }
+    if (n->mitm) lm_close_ap(n);
     memset(&n->info, 0, sizeof n->info); memset(n->updates, 0, sizeof n->updates); n->link_want = 0;
 }
 static void ldn_ap_connect(ldn_node *n, const ldn_hdr *h, const ldn_m_connect *c, const struct sockaddr_in *from) {
@@ -190,6 +218,7 @@ static void ldn_ap_connect(ldn_node *n, const ldn_hdr *h, const ldn_m_connect *c
 static void ldn_station_lost(ldn_node *n, int why) {   // the access point destroyed the network, rejected this node, or went silent
     if (n->state != ST_STATION_CONNECTED) return;
     LOG("ldn: left the network (reason %d)", why);
+    if (n->mitm) lm_close(n, 0);
     n->reason = why; memset(&n->info, 0, sizeof n->info); memset(n->updates, 0, sizeof n->updates); n->link_want = 0;
     ldn_set_state(n, ST_STATION);
 }
@@ -242,6 +271,219 @@ static void ldn_data(ldn_node *n, const ldn_m_data *d, const void *data, size_t 
     }
     pthread_mutex_unlock(&n->m);
     if (mine && n->deliver) n->deliver(n, d->src, d->sport, d->dst, d->dport, data, size);
+}
+
+// ---------- ldn_mitm mode: its packets, the access point's TCP and the station's ----------
+// Compression: each zero is followed by how many more zeros follow it (at most 255); other bytes stand for themselves. Returns the coded size, 0 if it does not fit
+static size_t lm_compress(const uint8_t *in, size_t size, uint8_t *out, size_t cap) {
+    size_t o = 0;
+    for (size_t i = 0; i < size; ) {
+        uint8_t b = in[i++];
+        if (o == cap) return 0;
+        out[o++] = b;
+        if (b) continue;
+        unsigned run = 0; while (i < size && !in[i] && run < 255) { run++; i++; }
+        if (o == cap) return 0;
+        out[o++] = (uint8_t)run;
+    }
+    return o;
+}
+static long lm_expand(const uint8_t *in, size_t size, uint8_t *out, size_t cap) {   // -1: truncated or too large
+    size_t o = 0;
+    for (size_t i = 0; i < size; ) {
+        uint8_t b = in[i++];
+        if (o == cap) return -1;
+        out[o++] = b;
+        if (b) continue;
+        if (i == size) return -1;
+        unsigned run = in[i++];
+        if (o + run > cap) return -1;
+        memset(out + o, 0, run); o += run;
+    }
+    return (long)o;
+}
+// A packet in out (LM_BUF bytes): compressed when that is shorter, as both other implementations send them. Returns its size, 0 for a body too large
+static size_t lm_frame(uint8_t *out, int type, const void *body, size_t size) {
+    lm_hdr h = {LM_MAGIC, (uint8_t)type, 0, (uint16_t)size, 0, {0}};
+    if (size > LM_BUF - sizeof h) return 0;
+    size_t c = size ? lm_compress(body, size, out + sizeof h, LM_BUF - sizeof h) : 0;
+    if (c && c < size) { h.compressed = 1; h.expanded = (uint16_t)size; h.length = (uint16_t)c; }
+    else if (size) memcpy(out + sizeof h, body, size);
+    memcpy(out, &h, sizeof h);
+    return sizeof h + h.length;
+}
+static void lm_mac(uint8_t mac[6], uint32_t ip) {   // 02:00 and the address, as ldn_mitm makes up a node's MAC from its IPv4 address
+    uint8_t m[6] = {2, 0, (uint8_t)(ip >> 24), (uint8_t)(ip >> 16), (uint8_t)(ip >> 8), (uint8_t)ip}; memcpy(mac, m, 6);
+}
+static uint32_t lm_bcast(const ldn_node *n) { return n->lan_ip | ~n->lan_mask; }
+static void lm_sockopts(int fd) {
+    int on = 1; struct timeval t = {1, 0};
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on); setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &t, sizeof t);
+}
+static void lm_close(ldn_node *n, int i) {
+    if (n->conn[i].fd >= 0) { close(n->conn[i].fd); n->conn[i].fd = -1; n->gen++; }
+    n->conn[i].len = 0;
+}
+static void lm_close_ap(ldn_node *n) {
+    for (int i = 1; i < 8; i++) lm_close(n, i);
+    if (n->listener >= 0) { close(n->listener); n->listener = -1; n->gen++; }
+    if (n->disc >= 0) { close(n->disc); n->disc = -1; n->gen++; }
+}
+static int lm_open_ap(ldn_node *n) {   // CreateNetwork: TCP for the stations and UDP for scans, both on the protocol's port
+    int on = 1; struct sockaddr_in any = {.sin_len = sizeof any, .sin_family = AF_INET, .sin_port = htons(n->port)};
+    n->listener = socket(AF_INET, SOCK_STREAM, 0); n->disc = socket(AF_INET, SOCK_DGRAM, 0); n->gen++;
+    if (n->listener < 0 || n->disc < 0) goto fail;
+    setsockopt(n->listener, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+    setsockopt(n->disc, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on); setsockopt(n->disc, SOL_SOCKET, SO_REUSEPORT, &on, sizeof on);
+    setsockopt(n->disc, SOL_SOCKET, SO_BROADCAST, &on, sizeof on);
+    if (bind(n->listener, (struct sockaddr *)&any, sizeof any) || listen(n->listener, 8) || bind(n->disc, (struct sockaddr *)&any, sizeof any)) goto fail;
+    return 0;
+fail:
+    LOG("[RED] ldn: cannot open port %u for the ldn_mitm access point (%s); is another copy hosting on this Mac?", n->port, strerror(errno));
+    lm_close_ap(n); return -1;
+}
+static void lm_send(ldn_node *n, int i, int type, const void *body, size_t size) {
+    uint8_t buf[LM_BUF]; size_t len = lm_frame(buf, type, body, size);
+    if (n->conn[i].fd < 0 || !len) return;
+    if (send(n->conn[i].fd, buf, len, 0) != (ssize_t)len) LOG("[RED] ldn: a packet to node %d was not sent whole (%s)", i, strerror(errno));
+}
+static void lm_sync(ldn_node *n) {   // the access point's table changed: SyncNetwork to every station
+    for (int i = 1; i < 8; i++) if (n->info.ldn.nodes[i].connected) lm_send(n, i, LM_SYNC, &n->info, sizeof n->info);
+}
+static int lm_listed(const ldn_node *n, const ldn_info *info) {   // where a table lists this station (its address and MAC), 0 if not yet
+    for (int i = 1; i < 8; i++) if (info->ldn.nodes[i].connected && info->ldn.nodes[i].ip == n->lan_ip && !memcmp(info->ldn.nodes[i].mac, n->mac, 6)) return i;
+    return 0;
+}
+static void lm_lost(ldn_node *n, int i) {   // the other side closed a connection
+    lm_close(n, i);
+    if (i) { if (n->info.ldn.nodes[i].connected) ldn_ap_drop(n, i, 0, WHY_USER); return; }
+    if (n->connecting == 1) { n->connecting = 3; pthread_cond_broadcast(&n->c); }
+    ldn_station_lost(n, WHY_DESTROYED_USER);   // the protocol carries no reason: the network ended, or this node was sent away
+}
+// One packet, under the lock: from a UDP socket (from, and disc for the scan socket) or from connection conn
+static void lm_packet(ldn_node *n, const lm_hdr *h, const uint8_t *body, size_t size, const struct sockaddr_in *from, int conn, int disc) {
+    uint8_t tmp[LM_BUF];
+    if (h->compressed) {
+        long k = lm_expand(body, size, tmp, sizeof tmp);
+        if (k < 0 || k != h->expanded) { LOG("[RED] ldn: an ldn_mitm packet (type %u) does not decompress", h->type); return; }
+        body = tmp; size = (size_t)k;
+    }
+    switch (h->type) {
+    case LM_SCAN:
+        if (disc && n->state == ST_AP_CREATED) {
+            uint8_t buf[LM_BUF]; size_t len = lm_frame(buf, LM_SCAN_RESP, &n->info, sizeof n->info);
+            sendto(n->disc, buf, len, 0, (const struct sockaddr *)from, sizeof *from);
+        }
+        break;
+    case LM_SCAN_RESP:
+        if (from && n->scanning && size == sizeof(ldn_info)) {
+            ldn_info info; memcpy(&info, body, sizeof info); int i = 0;
+            if (!info.ldn.nodes[0].user[0]) break;   // a network still being set up
+            while (i < n->nfound && memcmp(n->found[i].info.common.bssid, info.common.bssid, 6)) i++;   // one network per access point, as ldn_mitm keys them
+            if (i < 16) { n->found[i].info = info; n->found[i].from = *from; if (i == n->nfound) n->nfound++; }
+        }
+        break;
+    case LM_CONNECT:
+        if (conn > 0 && n->state == ST_AP_CREATED && size == sizeof(ldn_node_info) && !n->info.ldn.nodes[conn].connected) {
+            if (n->info.ldn.node_count >= n->info.ldn.node_max) { LOG("ldn: a station was turned away (the network is full)"); lm_close(n, conn); break; }
+            ldn_node_info *e = &n->info.ldn.nodes[conn]; memcpy(e, body, sizeof *e);
+            e->id = (uint8_t)conn; e->connected = 1; e->user[32] = 0; n->updates[conn] |= 1;
+            LOG("ldn: node %d (%.33s, %u.%u.%u.%u) joined the network", conn, e->user, e->ip >> 24, e->ip >> 16 & 255, e->ip >> 8 & 255, e->ip & 255);
+            ldn_ap_publish(n);
+        }
+        break;
+    case LM_SYNC:
+        if (conn == 0 && size == sizeof(ldn_info)) {
+            ldn_info info; memcpy(&info, body, sizeof info);
+            // joining: the answer is the first table that lists this node (one sent for another station's change may come first)
+            if (n->connecting == 1) { if ((n->connect_node = lm_listed(n, &info))) { n->connect_info = info; n->connecting = 2; pthread_cond_broadcast(&n->c); } }
+            else if (n->state == ST_STATION_CONNECTED) ldn_station_info(n, &info);
+        }
+        break;
+    }
+}
+static void lm_datagram(ldn_node *n, int fd, int disc) {
+    uint8_t buf[LM_BUF]; struct sockaddr_in from; socklen_t fl = sizeof from;
+    ssize_t len = recvfrom(fd, buf, sizeof buf, MSG_DONTWAIT, (struct sockaddr *)&from, &fl);
+    lm_hdr h; if (len < (ssize_t)sizeof h) return;
+    memcpy(&h, buf, sizeof h);
+    if (h.magic == LM_MAGIC && sizeof h + h.length <= (size_t)len) lm_packet(n, &h, buf + sizeof h, h.length, &from, -1, disc);
+}
+static void lm_stream(ldn_node *n, int i) {   // what arrived on a connection, cut into packets
+    lm_conn *c = &n->conn[i]; unsigned gen = n->gen;
+    ssize_t r = recv(c->fd, c->buf + c->len, sizeof c->buf - c->len, MSG_DONTWAIT);
+    if (r < 0 && (errno == EAGAIN || errno == EINTR)) return;
+    if (r <= 0) { lm_lost(n, i); return; }
+    c->len += (size_t)r;
+    while (c->len >= sizeof(lm_hdr)) {
+        lm_hdr h; memcpy(&h, c->buf, sizeof h); size_t total = sizeof h + h.length;
+        if (h.magic != LM_MAGIC || total > sizeof c->buf) { LOG("[RED] ldn: node %d sent something that is not ldn_mitm's protocol; closed", i); lm_lost(n, i); return; }
+        if (c->len < total) break;
+        lm_packet(n, &h, c->buf + sizeof h, h.length, NULL, i, 0);
+        if (gen != n->gen) return;   // the packet closed this connection
+        memmove(c->buf, c->buf + total, c->len - total); c->len -= total;
+    }
+}
+static void lm_accept(ldn_node *n) {   // a station connects; its slot is the first free one, and it joins when its Connect arrives
+    int fd = accept(n->listener, NULL, NULL), slot = 0;
+    if (fd < 0) return;
+    for (int i = 1; i < 8 && !slot; i++) if (n->conn[i].fd < 0 && !n->info.ldn.nodes[i].connected) slot = i;
+    if (n->state != ST_AP_CREATED || !slot) { close(fd); return; }
+    lm_sockopts(fd); n->conn[slot].fd = fd; n->conn[slot].len = 0; n->gen++;
+}
+static void lm_round(ldn_node *n) {   // the receive thread's poll in ldn_mitm mode
+    struct pollfd p[11]; int who[11], k = 0;
+    pthread_mutex_lock(&n->m);
+    unsigned gen = n->gen;
+    p[k] = (struct pollfd){n->ctl, POLLIN, 0}; who[k++] = -1;
+    if (n->disc >= 0) { p[k] = (struct pollfd){n->disc, POLLIN, 0}; who[k++] = -2; }
+    if (n->listener >= 0) { p[k] = (struct pollfd){n->listener, POLLIN, 0}; who[k++] = -3; }
+    for (int i = 0; i < 8; i++) if (n->conn[i].fd >= 0) { p[k] = (struct pollfd){n->conn[i].fd, POLLIN, 0}; who[k++] = i; }
+    pthread_mutex_unlock(&n->m);
+    if (poll(p, (nfds_t)k, 100) <= 0) return;
+    pthread_mutex_lock(&n->m);
+    for (int j = 0; j < k && gen == n->gen; j++) {
+        if (!(p[j].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+        if (who[j] == -1) lm_datagram(n, n->ctl, 0);
+        else if (who[j] == -2) lm_datagram(n, n->disc, 1);
+        else if (who[j] == -3) lm_accept(n);
+        else lm_stream(n, who[j]);
+    }
+    ldn_unlock(n);
+}
+// Join, under the lock: TCP to the access point (unlocked while it connects), Connect, then wait for the first SyncNetwork
+static Result lm_join(ldn_node *n, const ldn_info *net, const ldn_user *user, int version) {
+    uint32_t ap = net->ldn.nodes[0].ip;
+    struct sockaddr_in to = {.sin_len = sizeof to, .sin_family = AF_INET, .sin_port = htons(n->port), .sin_addr = {htonl(ap)}};
+    pthread_mutex_unlock(&n->m);
+    int fd = socket(AF_INET, SOCK_STREAM, 0), ok = 0;
+    if (fd >= 0) {
+        fcntl(fd, F_SETFL, O_NONBLOCK);
+        if (!connect(fd, (struct sockaddr *)&to, sizeof to)) ok = 1;
+        else if (errno == EINPROGRESS) {
+            struct pollfd p = {fd, POLLOUT, 0}; int e = 0; socklen_t el = sizeof e;
+            ok = poll(&p, 1, 3000) == 1 && !getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &el) && !e;
+        }
+        fcntl(fd, F_SETFL, 0);
+    }
+    pthread_mutex_lock(&n->m);
+    if (!ok || n->state != ST_STATION) {
+        if (fd >= 0) close(fd);
+        LOG("ldn: cannot reach the access point at %u.%u.%u.%u:%u", ap >> 24, ap >> 16 & 255, ap >> 8 & 255, ap & 255, n->port);
+        return ok ? LDN_INVALID_STATE : LDN_CONNECT_FAILURE;
+    }
+    lm_sockopts(fd); lm_close(n, 0); n->conn[0].fd = fd; n->gen++;
+    ldn_node_info me; memset(&me, 0, sizeof me);
+    me.ip = n->lan_ip; memcpy(me.mac, n->mac, 6); me.connected = 1; memcpy(me.user, user->user, sizeof me.user); me.user[32] = 0; me.version = (uint16_t)version;
+    n->connecting = 1;
+    lm_send(n, 0, LM_CONNECT, &me, sizeof me);
+    uint64_t end = ldn_now_ms() + 4000;
+    while (n->connecting == 1 && ldn_now_ms() < end) { struct timespec t = {0, 100 * 1000000}; pthread_cond_timedwait_relative_np(&n->c, &n->m, &t); }
+    int got = n->connecting; n->connecting = 0;
+    if (got == 2) return RES_OK;   // connect_node: this node's slot
+    lm_close(n, 0);
+    return got == 1 ? LDN_CONNECT_TIMEOUT : LDN_CONNECT_FAILURE;   // 3: the access point closed the connection (full)
 }
 
 // ---------- the receive thread ----------
@@ -300,6 +542,7 @@ static void ldn_message(ldn_node *n, const uint8_t *buf, size_t len, const struc
     ldn_unlock(n);
 }
 static void ldn_timers(ldn_node *n) {   // once a second: the access point's table and keepalive, the station's ping; silence for timeout_ms drops the other side
+    if (n->mitm) return;   // ldn_mitm: TCP tells when the other side goes
     pthread_mutex_lock(&n->m);
     uint64_t now = ldn_now_ms();
     if (now >= n->tick) {
@@ -318,6 +561,7 @@ static void *ldn_thread(void *arg) {
     ldn_node *n = arg; uint8_t *buf = malloc(LDN_DGRAM_MAX);
     pthread_setname_np("dm ldn");
     while (buf && atomic_load_explicit(&n->running, memory_order_acquire)) {
+        if (n->mitm) { lm_round(n); continue; }
         struct pollfd p[2] = {{n->ctl, POLLIN, 0}, {n->disc, POLLIN, 0}};
         int r = poll(p, 2, 100);
         for (int i = 0; r > 0 && i < 2; i++) {
@@ -332,12 +576,12 @@ static void *ldn_thread(void *arg) {
 }
 
 // ---------- transport ----------
-static void ldn_parse_peers(ldn_node *n, const char *list) {   // DM_LDN_PEERS: host[:port], comma-separated, numeric IPv4
+static void ldn_parse_peers(ldn_node *n, const char *list) {   // DM_LDN_PEERS: host[:port], comma-separated, numeric IPv4; the port defaults to the node's
     n->npeers = 0;
     for (const char *p = list; p && *p && n->npeers < 8; ) {
         char item[64]; size_t len = strcspn(p, ","); if (len >= sizeof item) len = sizeof item - 1;
         memcpy(item, p, len); item[len] = 0; p += len + (p[len] == ',');
-        char *colon = strchr(item, ':'); unsigned port = LDN_PORT; if (colon) { *colon = 0; port = (unsigned)atoi(colon + 1); }
+        char *colon = strchr(item, ':'); unsigned port = n->port; if (colon) { *colon = 0; port = (unsigned)atoi(colon + 1); }
         struct sockaddr_in a = {.sin_len = sizeof a, .sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
         if (inet_pton(AF_INET, item, &a.sin_addr) == 1 && port && port < 65536) n->peers[n->npeers++] = a;
         else if (*item) LOG("[RED] ldn: DM_LDN_PEERS entry \"%s\" is not an IPv4 address[:port]; skipped", item);
@@ -346,8 +590,19 @@ static void ldn_parse_peers(ldn_node *n, const char *list) {   // DM_LDN_PEERS: 
 static int ldn_start(ldn_node *n) {
     if (n->running) return 0;
     int on = 1; unsigned char loop = 1, ttl = 1;
-    n->ctl = socket(AF_INET, SOCK_DGRAM, 0); n->disc = socket(AF_INET, SOCK_DGRAM, 0);
     struct sockaddr_in any = {.sin_len = sizeof any, .sin_family = AF_INET};
+    if (n->mitm) {   // the scan socket; the access point's sockets open with its network
+        n->ctl = socket(AF_INET, SOCK_DGRAM, 0);
+        if (n->ctl < 0 || bind(n->ctl, (struct sockaddr *)&any, sizeof any)) goto fail;
+        setsockopt(n->ctl, SOL_SOCKET, SO_BROADCAST, &on, sizeof on);
+        n->running = 1;
+        if (pthread_create(&n->th, NULL, ldn_thread, n)) { n->running = 0; goto fail; }
+        uint32_t a = n->lan_ip, m = n->lan_mask;
+        LOG("ldn: ldn_mitm protocol on port %u from %u.%u.%u.%u/%u.%u.%u.%u, %d peer%s listed", n->port, a >> 24, a >> 16 & 255, a >> 8 & 255, a & 255,
+            m >> 24, m >> 16 & 255, m >> 8 & 255, m & 255, n->npeers, n->npeers == 1 ? "" : "s");
+        return 0;
+    }
+    n->ctl = socket(AF_INET, SOCK_DGRAM, 0); n->disc = socket(AF_INET, SOCK_DGRAM, 0);
     if (n->ctl < 0 || n->disc < 0 || bind(n->ctl, (struct sockaddr *)&any, sizeof any)) goto fail;
     setsockopt(n->ctl, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof loop);
     setsockopt(n->ctl, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof ttl);
@@ -372,12 +627,16 @@ static void ldn_stop(ldn_node *n) {
     if (!n->running) return;
     atomic_store_explicit(&n->running, 0, memory_order_release);
     pthread_join(n->th, NULL);
-    close(n->ctl); close(n->disc); n->ctl = n->disc = -1;
+    if (n->mitm) { lm_close_ap(n); lm_close(n, 0); }
+    if (n->ctl >= 0) close(n->ctl);
+    if (n->disc >= 0) close(n->disc);
+    n->ctl = n->disc = -1;
 }
 static void ldn_node_init(ldn_node *n, uint16_t port) {
     memset(n, 0, sizeof *n);
     pthread_mutex_init(&n->m, NULL); pthread_mutex_init(&n->link_m, NULL); pthread_cond_init(&n->c, NULL);
-    n->ctl = n->disc = -1; n->port = port; n->timeout_ms = 5000;
+    n->ctl = n->disc = n->listener = -1; n->port = port; n->timeout_ms = 5000;
+    for (int i = 0; i < 8; i++) n->conn[i].fd = -1;
     arc4random_buf(n->mac, 6); n->mac[0] = (uint8_t)((n->mac[0] & 0xfe) | 2);   // locally administered, unicast
 }
 
@@ -385,13 +644,15 @@ static void ldn_node_init(ldn_node *n, uint16_t port) {
 static Result ldn_initialize(ldn_node *n) {
     pthread_mutex_lock(&n->m);
     if (n->state != ST_NONE) { ldn_unlock(n); return LDN_INVALID_STATE; }
+    if (n->mitm && n->ipconfig && n->ipconfig(n, &n->lan_ip, &n->lan_mask)) { ldn_unlock(n); return LDN_DEVICE_NOT_AVAILABLE; }
+    if (n->mitm) lm_mac(n->mac, n->lan_ip);   // the address the other implementations expect a node's MAC to be made from
     if (ldn_start(n)) { ldn_unlock(n); return LDN_DEVICE_NOT_AVAILABLE; }
     n->reason = WHY_NONE; ldn_set_state(n, ST_INIT);
     ldn_unlock(n); return RES_OK;
 }
 static void ldn_leave_locked(ldn_node *n, int why) {   // whatever this node runs, it stops: back to initialized
     if (n->state == ST_AP_CREATED || n->state == ST_AP) ldn_ap_teardown(n, why == WHY_SYSTEM ? WHY_DESTROYED_SYSTEM : WHY_DESTROYED_USER);
-    if (n->state == ST_STATION_CONNECTED) { ldn_send(n, &n->to[0], M_LEAVE, n->info.id.session, NULL, 0); memset(&n->info, 0, sizeof n->info); n->link_want = 0; }
+    if (n->state == ST_STATION_CONNECTED) { ldn_send(n, &n->to[0], M_LEAVE, n->info.id.session, NULL, 0); if (n->mitm) lm_close(n, 0); memset(&n->info, 0, sizeof n->info); n->link_want = 0; }
     if (n->state > ST_INIT) ldn_set_state(n, ST_INIT);
 }
 static Result ldn_finalize(ldn_node *n) {
@@ -422,6 +683,7 @@ static Result ldn_create(ldn_node *n, const ldn_config *cfg, const ldn_security 
     i->id.intent = cfg->intent;
     if (sp) { memcpy(i->id.session, sp->session, 16); memcpy(i->ldn.sec_param, sp->data, 16); }
     else { arc4random_buf(i->id.session, 16); arc4random_buf(i->ldn.sec_param, 16); }
+    if (n->mitm && lm_open_ap(n)) { ldn_unlock(n); return LDN_DEVICE_NOT_AVAILABLE; }
     memcpy(i->common.bssid, n->mac, 6);
     static const char hex[] = "0123456789abcdef";
     for (int k = 0; k < 32; k++) i->common.ssid.name[k] = hex[i->id.session[k / 2] >> (k & 1 ? 0 : 4) & 15];
@@ -429,13 +691,15 @@ static Result ldn_create(ldn_node *n, const ldn_config *cfg, const ldn_security 
     i->ldn.sec_mode = sec->mode; i->ldn.node_max = cfg->node_max;
     uint32_t subnet = 0xa9fe0000u | (uint32_t)(1 + i->id.session[15] % 254) << 8;   // 169.254.x.0/24
     ldn_node_info *me = &i->ldn.nodes[0];
-    me->ip = subnet | 1; memcpy(me->mac, n->mac, 6); me->id = 0; me->connected = 1;
+    me->ip = n->mitm ? n->lan_ip : subnet | 1;   // ldn_mitm: the Mac's own address, where the game's sockets are
+    memcpy(me->mac, n->mac, 6); me->id = 0; me->connected = 1;
     memcpy(me->user, user->user, sizeof me->user); me->user[32] = 0; me->version = cfg->version;
     for (int k = 1; k < 8; k++) i->ldn.nodes[k].id = (uint8_t)k;
     n->sec = *sec; n->self = 0; memset(n->updates, 0, sizeof n->updates); n->updates[0] = 1; n->reason = WHY_NONE;
     ldn_ap_publish(n);
-    n->link_want = me->ip; ldn_set_state(n, ST_AP_CREATED);
-    LOG("ldn: network %016llx scene %u created by %.33s at 169.254.%u.1, up to %u nodes", (unsigned long long)cfg->intent.lcid, cfg->intent.scene, me->user, subnet >> 8 & 255, cfg->node_max);
+    n->link_want = n->mitm ? 0 : me->ip; ldn_set_state(n, ST_AP_CREATED);
+    LOG("ldn: network %016llx scene %u created by %.33s at %u.%u.%u.%u, up to %u nodes", (unsigned long long)cfg->intent.lcid, cfg->intent.scene, me->user,
+        me->ip >> 24, me->ip >> 16 & 255, me->ip >> 8 & 255, me->ip & 255, cfg->node_max);
     ldn_unlock(n); return RES_OK;
 }
 static Result ldn_destroy(ldn_node *n) {
@@ -483,6 +747,7 @@ static Result ldn_disconnect(ldn_node *n) {
     pthread_mutex_lock(&n->m);
     if (n->state != ST_STATION_CONNECTED) { ldn_unlock(n); return LDN_INVALID_STATE; }
     ldn_send(n, &n->to[0], M_LEAVE, n->info.id.session, NULL, 0);
+    if (n->mitm) lm_close(n, 0);
     memset(&n->info, 0, sizeof n->info); n->link_want = 0; n->reason = WHY_USER; ldn_set_state(n, ST_STATION);
     ldn_unlock(n); return RES_OK;
 }
@@ -500,6 +765,14 @@ static int ldn_match(const ldn_info *i, const ldn_filter *f) {
 static void ldn_probe_locked(ldn_node *n, int wait_ms) {
     n->nfound = 0; n->scanning = 1;
     pthread_mutex_unlock(&n->m);
+    if (n->mitm) {   // Scan to the subnet's broadcast address and to each listed peer
+        uint8_t probe[LM_BUF]; size_t len = lm_frame(probe, LM_SCAN, NULL, 0);
+        struct sockaddr_in b = {.sin_len = sizeof b, .sin_family = AF_INET, .sin_port = htons(n->port), .sin_addr = {htonl(lm_bcast(n))}};
+        sendto(n->ctl, probe, len, 0, (struct sockaddr *)&b, sizeof b);
+        for (int k = 0; k < n->npeers; k++) sendto(n->ctl, probe, len, 0, (struct sockaddr *)&n->peers[k], sizeof n->peers[k]);
+        struct timespec t = {wait_ms / 1000, (long)(wait_ms % 1000) * 1000000}; nanosleep(&t, NULL);
+        pthread_mutex_lock(&n->m); n->scanning = 0; return;
+    }
     uint8_t probe[sizeof(ldn_hdr)]; ldn_hdr h = {LDN_MAGIC, LDN_WIRE, M_SCAN, 0, {0}}; memcpy(probe, &h, sizeof h);
     struct sockaddr_in g = {.sin_len = sizeof g, .sin_family = AF_INET, .sin_port = htons(n->port), .sin_addr = {htonl(LDN_GROUP)}};
     struct in_addr ifs[2] = {{htonl(INADDR_LOOPBACK)}, {htonl(INADDR_ANY)}};
@@ -514,7 +787,7 @@ static Result ldn_scan(ldn_node *n, ldn_info *out, int *count, int max, const ld
     *count = 0;
     pthread_mutex_lock(&n->m);
     if (n->state != ST_INIT && n->state != ST_AP && n->state != ST_AP_CREATED && n->state != ST_STATION) { ldn_unlock(n); return LDN_INVALID_STATE; }
-    ldn_probe_locked(n, 300);
+    ldn_probe_locked(n, n->mitm ? 500 : 300);
     int k = 0;
     for (int i = 0; i < n->nfound && k < max; i++)
         if (ldn_match(&n->found[i].info, f) && memcmp(n->found[i].info.id.session, n->info.id.session, 16)) out[k++] = n->found[i].info;
@@ -528,10 +801,21 @@ static Result ldn_join(ldn_node *n, const ldn_info *want, const ldn_security *se
     int k = -1;
     for (int i = 0; i < n->nfound; i++) if (!memcmp(n->found[i].info.id.session, want->id.session, 16)) k = i;
     if (k < 0) {
-        ldn_probe_locked(n, 300);
+        ldn_probe_locked(n, n->mitm ? 500 : 300);
         for (int i = 0; i < n->nfound; i++) if (!memcmp(n->found[i].info.id.session, want->id.session, 16)) k = i;
     }
     if (k < 0 || n->state != ST_STATION) { ldn_unlock(n); return LDN_CONNECT_NOT_FOUND; }
+    if (n->mitm) {
+        Result r = lm_join(n, &n->found[k].info, user, version);
+        if (r == RES_OK && n->state == ST_STATION) {
+            n->self = n->connect_node; n->reason = WHY_NONE;
+            memset(&n->info, 0, sizeof n->info); memset(n->updates, 0, sizeof n->updates); ldn_station_info(n, &n->connect_info);
+            ldn_set_state(n, ST_STATION_CONNECTED);
+            LOG("ldn: joined %.33s's network as node %d", n->info.ldn.nodes[0].user, n->self);
+        } else if (r == RES_OK) { lm_close(n, 0); r = LDN_INVALID_STATE; }
+        else LOG("ldn: could not join the network (result 0x%x)", r);
+        ldn_unlock(n); return r;
+    }
     struct sockaddr_in ap = n->found[k].from;
     ldn_m_connect c; memset(&c, 0, sizeof c); c.sec = *sec; c.user = *user; c.version = (uint32_t)version; memcpy(c.mac, n->mac, 6);
     n->connect_info = n->found[k].info; n->connecting = 1;
@@ -572,12 +856,13 @@ static Result ldn_get_ip(ldn_node *n, uint32_t *ip, uint32_t *mask) {
     pthread_mutex_lock(&n->m);
     Result r = n->state == ST_AP_CREATED || n->state == ST_STATION_CONNECTED ? RES_OK : LDN_INVALID_STATE;
     if (ip) *ip = r ? 0 : n->info.ldn.nodes[n->self].ip;
-    if (mask) *mask = r ? 0 : ldn_mask(n);
+    if (mask) *mask = r ? 0 : n->mitm ? n->lan_mask : ldn_mask(n);
     ldn_unlock(n); return r;
 }
 static int ldn_get_state(ldn_node *n) { pthread_mutex_lock(&n->m); int s = n->state; ldn_unlock(n); return s; }
 
 #ifndef DM_LDN_TEST
+#include "net_socket.h"
 // ---------- the game's side: one node per process ----------
 static ldn_node g_ldn;
 static void *_Atomic g_ldn_ev;
@@ -595,16 +880,26 @@ static Result ldn_trace(const char *name, Result r) {
     { static const char *arm; if (!arm) arm = getenv("DM_PROBE_ARM") ?: "";   // DM_PROBE_ARM=ldn: wide probes start when the game opens local wireless
       if (dm_probe_arm && !strcmp(arm, "ldn") && (!strcmp(name, "ldn_open_ap") || !strcmp(name, "ldn_open_station") || !strcmp(name, "ldn_scan"))) dm_probe_arm(name); } if (g_ldn_trace < 0) g_ldn_trace = getenv("DM_NET_TRACE") && atoi(getenv("DM_NET_TRACE")); if (g_ldn_trace) LOG("ldn trace: %s → %#x", name, r); return r; }
 #define LDN_T(name, e) ldn_trace(name, (e))
+// ldn_mitm mode: the address and mask of the interface the game's sockets use (DM_NETWORK=lan), in host order
+static int ldn_hle_ipconfig(ldn_node *n, uint32_t *ip, uint32_t *mask) {
+    (void)n; uint32_t a, m;
+    if (!dm_net_enabled()) { LOG("[RED] ldn: DM_LDN_MODE=mitm needs DM_NETWORK=lan, so the game's sockets are the Mac's own; local wireless stays off"); return -1; }
+    if (dm_net_ipconfig(&a, &m)) { LOG("[RED] ldn: no network interface is up for DM_LDN_MODE=mitm; local wireless stays off"); return -1; }
+    *ip = ntohl(a); *mask = ntohl(m); return 0;
+}
 static void ldn_hle_setup(void) {
-    const char *p = getenv("DM_LDN_PORT"); int port = p ? atoi(p) : LDN_PORT;
-    ldn_node_init(&g_ldn, (uint16_t)(port > 0 && port < 65536 ? port : LDN_PORT));
+    int mitm = dm_ldn_mitm(), def = mitm ? LM_PORT : LDN_PORT;
+    const char *p = getenv("DM_LDN_PORT"); int port = p ? atoi(p) : def;
+    ldn_node_init(&g_ldn, (uint16_t)(port > 0 && port < 65536 ? port : def));
+    g_ldn.mitm = mitm; g_ldn.ipconfig = ldn_hle_ipconfig;
     ldn_parse_peers(&g_ldn, getenv("DM_LDN_PEERS"));
+    if (!mitm && dm_net_enabled()) LOG("[RED] ldn: DM_NETWORK=lan gives the game the Mac's own sockets, which do not reach this protocol's 169.254 network; use DM_LDN_MODE=mitm with it");
     g_ldn.changed = ldn_hle_changed; g_ldn.link_up = ldn_hle_link_up; g_ldn.link_down = ldn_hle_link_down; g_ldn.deliver = ldn_hle_deliver;
 }
 static ldn_node *ldn_g(void) { pthread_once(&g_ldn_once, ldn_hle_setup); return &g_ldn; }
 
-HLE_FORCE("_ZN2nn3ldn10InitializeEv", "local wireless: starts this node (DM_NET=local or more); fails as a Switch with wireless off when DM_NET is off", Result, h_ldn_Init, void) {
-    if (dm_net_mode() == DM_NET_OFF) return RES_FAIL;
+HLE_FORCE("_ZN2nn3ldn10InitializeEv", "local wireless: starts this node (DM_NET=local or more, or DM_LDN_MODE=mitm); fails as a Switch with wireless off otherwise", Result, h_ldn_Init, void) {
+    if (dm_net_mode() == DM_NET_OFF && !dm_ldn_mitm()) return RES_FAIL;
     return LDN_T("ldn_initialize", ldn_initialize(ldn_g()));
 }
 HLE_FORCE("_ZN2nn3ldn8FinalizeEv", "local wireless: leaves any network and stops the node", void, h_ldn_Fini, void) { ldn_finalize(ldn_g()); }

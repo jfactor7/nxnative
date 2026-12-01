@@ -45,3 +45,6 @@ int dm_net_deliver(uint32_t src, uint16_t sport, uint32_t dst, uint16_t dport, c
 // lan and online are later phases and include local. Read once.
 enum { DM_NET_OFF, DM_NET_LOCAL, DM_NET_LAN, DM_NET_ONLINE };
 int dm_net_mode(void);
+// DM_LDN_MODE=mitm: local wireless speaks ldn_mitm's protocol (hle_ldn.c) on the Mac's own network, with the game's sockets on it (DM_NETWORK=lan); it turns local
+// wireless on without DM_NET. Read once.
+int dm_ldn_mitm(void);

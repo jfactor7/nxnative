@@ -126,6 +126,9 @@ DM_KEYS	switch	Scripted input: `<seconds or f<frame>>:<key>[+key][~hold or ~f<fr
 DM_LANG	player	Game language as a language code (default `en-US`; the iOS app sets the one the IPA was packed with)
 DM_LAUNCHER	switch	`0` skips the iOS settings screen or the Mac settings window and starts the game at once, with the saved choices (on the Mac also `--no-launcher`)
 DM_LAUNCH_PARAM	path	File whose bytes `oe::TryPopLaunchParameter` returns once; `oe::ExecuteProgram` sets it for the program it starts; a relaunch removes it
+DM_LDN_MODE	player	Local wireless protocol: `dm` (the default) is this host's own (`DM_NET=local`, games' sockets on a 169.254 overlay, copies on one Mac or across Macs); `mitm` speaks ldn_mitm's protocol (UDP/TCP port 11452), so a copy plays with Ryujinx's ldn_mitm mode and Switches running ldn_mitm on the same network. `mitm` needs `DM_NETWORK=lan` (the game's sockets on the Mac's own address), turns local wireless on without `DM_NET`, and fits one copy per Mac (hle_ldn.c)
+DM_LDN_PEERS	player	`=host[:port],…` (numeric IPv4): local wireless scans also ask these hosts, for networks that do not pass multicast or broadcast between the Macs (a VPN, a guest network); the port defaults to `DM_LDN_PORT`
+DM_LDN_PORT	player	UDP port of local wireless discovery and control (default 41921; 11452, ldn_mitm's, with `DM_LDN_MODE=mitm`, where TCP uses it too). Every copy that should meet must use the same port
 DM_LINK_VTICK	switch	`0` keeps the system's display-link rate on 144 or 165 Hz Mac screens; by default the link counts only the refreshes nearest a steady 1/60 s clock
 DM_LOADHASH	diagnostic	`=1` logs an address-independent SHA-256 per module after loading
 DM_LONGFRAME	diagnostic	`0` turns off the long-frame log (on by default), a line for a frame over 20 ms or with GPU time over 16.7 ms that is clearly above recent frames
@@ -150,7 +153,9 @@ DM_MOVIE_TRACE	diagnostic	When set, the movie decoder logs every call with its t
 DM_MSL_DIR	path	Parent folder of the shader libraries: NVN loads from `b-<chain version>/` or the one file `b-<chain version>.img` beneath it, Vulkan from `vk/`, GL from `gl/`; the app and the Mac launcher set it
 DM_MSL_LIB_COPY	diagnostic	`1` disables whole-image slicing and copies every `.metallib` mapping into allocator-owned `dispatch_data` on Mac and iOS (`nvn_mtl.m` `lib_from_map`); `0` borrows loose-file mappings on iOS too (packed `b-<chain>.img` images are mapped once and sliced by default when address space allows)
 DM_NDVE_ENGINE	switch	`0` runs nn::ndve's movie network (Ocarina of Time's title and opening movies) as the game's 12 translated dispatches after its colour conversion instead of the host's kernels (dm/gfx/msl/ndve_engine.metal, on by default: the same output, about half the frame's GPU time on an M4 Pro); `ab` alternates with DM_AB; `check` runs the game's dispatches and the host's network beside them and logs every 300 frames how many texels of the two differ. The host's kernels take only the model they were written for, bound by its shaders' keys and its weights' layout (docs/reference/shaders.md, The NDVE movie network by the host)
+DM_NET	player	Which networks the player turns on: `off` (the default) keeps every network service offline; `local` adds local wireless between copies (`nn::ldn`, hle_ldn.c); `lan` and `online` are later phases and include `local`
 DM_NETWORK	switch	`lan` puts the game's `nn::socket` sockets on the host's own IPv4 TCP/UDP sockets and has nifm report the host interface (dm/host/hle_net_backend.c; off by default: the offline local UDP/EventFd service answers). Name resolution, TLS, local wireless and the online services stay offline
+DM_NET_TRACE	diagnostic	`=1`: logs every local wireless call and its result, each socket call, and each socket failure with the host function that failed (hle_ldn.c, hle_net.c)
 DM_NICK	switch	The account nickname the game sees (default `Player`)
 DM_NRO	switch	`0` turns off loading of the NRO modules the game's NRR files register (on by default): every `nn::ro::LoadModule` then fails
 DM_NRO_CAPTURE	diagnostic	folder: a `nn::ro::LoadModule` with no rewritten copy writes the image to `<folder>/<SHA-256>.nro` and ends the run (the NSP script's capture of an NRO the game decodes at run time)
@@ -355,8 +360,11 @@ DM_PREV_PROGRAM	switch	What `oe::GetPreviousProgramIndex` answers (default -1, s
 DM_PREWARM_UPLOAD_URL	switch	`=<url>` (`pack_app.py`, `build_ipa.sh`): overrides `dm/services/prewarm-inbox/endpoint.txt` as `DMPrewarmUploadURL` in the packaged app's `Info.plist` for automatic NVN `pso_user.tsv` uploads (empty disables embedding a URL)
 DM_PROBE	diagnostic	`=module:offset,…` (Mac only): puts a `brk` at each guest address and on every hit prints the thread, registers, strings they point to and a backtrace, then runs the original instruction
 DM_PROBE_ALL	diagnostic	Set: probe hits (`DM_PROBE`) also print x8–x18
+DM_PROBE_ARM	diagnostic	`=ldn`: the `DM_PROBE_FILE` probes are placed only when the game first opens local wireless (an access point, a station or a scan), so code that also runs at boot does not flood the log
+DM_PROBE_BRIEF	diagnostic	`=1`: a probe hit prints one line (its count, time, frame, thread, x0–x3 and lr) instead of the registers, strings and backtrace; `module:offset^` keeps the backtrace for that probe
 DM_PROBE_DUMP	diagnostic	`=module:offset:length[:file]`: on the first hit of any probe, writes that range of guest memory to a file (default `run/<platform>/probe_dump.bin`)
 DM_PROBE_EVERY	diagnostic	`=N`: every guest probe hit inside `DM_PROBE_FRAMES` counts, every N-th prints (its `#` is then the true hit count, for rates); `DM_PROBE_LIMIT` caps the printed ones
+DM_PROBE_FILE	path	A file of probes in `DM_PROBE`'s form, one per line or comma-separated, added to `DM_PROBE`'s, for lists too long for the environment (up to 4096 probes); `DM_PROBE_ARM` can hold them back
 DM_PROBE_FRAMES	diagnostic	Presented frame or inclusive `start-end` range in which guest probes print observations
 DM_PROBE_HEAP	diagnostic	`=<name>,<start>,<size>,<free list>,<used list>`: hex offsets of the sead heap layout the probes' `!xN` heap walk uses (default Mario's `0,28,30,b0,c8`)
 DM_PROBE_HEAPFRAME	diagnostic	`=<vtable offset in main>` (hex): the probes' heap walk treats heaps of that class as frame heaps (head +0xe0, tail +0xe8)
@@ -494,6 +502,7 @@ DM_T_DUMP	test	`tests/t_blend_zero.m` prints the red channel each draw stored, r
 DM_UDC_SELFTEST	diagnostic	`=1` runs a start-up check of DontCare load and store on private depth-stencil and RGBA8 textures (clear, Load + DontCare, read back) and logs one result line
 DM_UE_SHADERS	path	Folder of the Unreal shader code archives decoded by `uepak.py`, for `shader_split.py` (default `ue_shaders` beside the RomFS); needed when the RomFS has Unreal paks
 DM_UE_TEXTURE_POOL	switch	Megabytes Unreal's texture streaming pool (`r.Streaming.PoolSize`) is raised to, overriding the profile's `ue_texture_pool`; `0` keeps the game's own pool. On iOS only this switch turns it on (`Documents/env.txt`)
+DM_UID	player	`=<32 hex digits>`: the account user ID of user 1 instead of the default one (hle_account.c). Games that tie a save to the user ID (Animal Crossing) then ask whether to use the earlier user's save
 DM_UPSCALER	player	`metalfx` draws the game's own upscaler shaders (NDSR networks found by the shader map) with MetalFX's spatial scaler; `game` (the default) runs them; `ab` with `DM_AB=<frames>` draws it with MetalFX in every second phase (a measurement in one run)
 DM_VK_CAPTURE	path	`=<dir>` (Mac) writes every SPIR-V module the game creates to `<dir>/<key>.spv`; the NSP script's Vulkan shader capture stage sets it
 DM_VK_LOG	diagnostic	`=1` logs Vulkan object creation in the Vulkan-on-Metal layer
@@ -510,5 +519,6 @@ DM_XCODE_DERIVED_DATA	path	Xcode derived data folder for `build_ipa.sh` (default
 DM_XCODE_PROJECT_DIR	path	Folder of the per-game Xcode project that `build_ipa.sh --prepare-xcode` makes (default `$W/xcode`); the NSP script sets it
 DM_XUSB	switch	`0` stops reading wired Xbox 360 pads over USB that macOS has no driver for, such as a PDP Xbox 360 pad (`pad_gip_mac.h`, `pad_xusb.h`); Mac only
 DM_XUSB_LOG	diagnostic	`1` logs each decoded state change of a wired Xbox 360 pad read over USB (`pad_gip_mac.h`); Mac only
+DM_YAZ0_NATIVE	test	`=0`: shader_split.py decodes Yaz0 in Python alone instead of the native yaz0.c (the same output)
 DM_YIELD_BACKOFF	switch	`0` turns off the yield back-off; `=<cap µs>[:<start µs>]` sets its sleep cap and the run of yields after which it starts (default 250:2000). Fields accept nonnegative integer microseconds through `INT64_MAX/1000`; invalid values fall back to the full default `250:2000`
 DM_YIELD_CLOCK	diagnostic	Clock-reading yield loops: 0 uses ordinary yield backoff, 1 backs off from the start, 2 also sleeps to the predicted end (default)
