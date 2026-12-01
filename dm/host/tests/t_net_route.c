@@ -92,7 +92,7 @@ int main(void) {
     address(a, OTHER, 5000); assert(h_nsk_Connect(conn, a, 16) == -1 && h_sk_GetLastError() == SK_ENETDOWN);
 
     // The link's own error comes back to the sender; a link that delivers from inside its send does not deadlock.
-    sent.error = 65; assert(sendto_ip(any, "x", PEER, 5000) == -1 && h_sk_GetLastError() == 65); sent.error = 0;
+    sent.error = 113; assert(sendto_ip(any, "x", PEER, 5000) == -1 && h_sk_GetLastError() == 113); sent.error = 0;
     sent.echo = 1; assert(sendto_ip(own, "echo", PEER, 5000) == 4 && take(own, buf, &ip, &port) == 4 && !strcmp(buf, "echo") && ip == PEER); sent.echo = 0;
 
     // Loopback works as before with the link up.

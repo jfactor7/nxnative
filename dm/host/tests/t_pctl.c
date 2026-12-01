@@ -9,6 +9,8 @@ void dm_applet_leave(void) {}
 #include <unistd.h>
 
 static int unexpected, checks, fails;
+static int net_mode;   // hle_net.c: DM_NET, off unless a check turns it on
+int dm_net_mode(void) { return net_mode; }
 void *guest_sym(const char *name) { (void)name; unexpected++; return NULL; }
 module_t *module_of(const void *p) { (void)p; unexpected++; return NULL; }
 void hle_bind_system_event(void *g, int autoclear) { (void)g; (void)autoclear; unexpected++; }
@@ -105,6 +107,15 @@ int main(void) {
         if (check) CHECK(check(args[i]) == 0, "ending communication does not grant permission");
         if (available) CHECK(available() == 0, "permission queries do not make communication available");
     }
+    // With DM_NET on, the player turned networking on, as a Switch with no parental controls: communication is allowed and available; the age check is unchanged
+    net_mode = DM_NET_LOCAL;
+    for (size_t i = 0; i < sizeof args / sizeof *args; i++) {
+        if (check) CHECK(check(args[i]) == 1, "DM_NET on: the permission query allows communication");
+        if (begin) CHECK(begin(args[i]) == 1, "DM_NET on: begin agrees with the permission query");
+        if (available) CHECK(available() == 1, "DM_NET on: communication is available");
+    }
+    CHECK(agc(agc_uid) == 0, "DM_NET on: the minimum-age check still says no");
+    net_mode = DM_NET_OFF;
     // GameChat's camera video storage with no camera: blank images of the size, their handles in the 0xe0-byte storage type, released at Finalize; the game's buffer needs a page
     size_t (*lsize)(int, int, int) = hook("_ZN2nn4chat35CalculateLocalCameraVideoBufferSizeEiii");
     void (*linit)(void *, int, int, int, void *, size_t) = hook("_ZN2nn4chat33InitializeLocalCameraVideoStorageEPNS0_20LocalCameraVideoTypeEiiiPvm");

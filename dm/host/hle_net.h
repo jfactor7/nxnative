@@ -40,3 +40,8 @@ void dm_net_link_down(void);                   // later sends into the subnet fa
 // A datagram from a peer of the link, for this node's address or a broadcast: queued at the matching sockets as a local one would be, dropped when none
 // matches or a queue is full (UDP). 0 when queued at one socket at least.
 int dm_net_deliver(uint32_t src, uint16_t sport, uint32_t dst, uint16_t dport, const void *data, size_t size);
+
+// DM_NET: which networks the player turned on. off (the default, and anything unrecognised) keeps every network service offline; local adds local wireless (nn::ldn);
+// lan and online are later phases and include local. Read once.
+enum { DM_NET_OFF, DM_NET_LOCAL, DM_NET_LAN, DM_NET_ONLINE };
+int dm_net_mode(void);

@@ -1,6 +1,6 @@
 // nn::friends (friends / presence / invitations, out of scope): every interface that connects to the friends service is cut to "unavailable".
 // Not cut: the getters of Friend / Profile / FriendPresence and the constructors of Friend / Profile / UserPresence (they only read and write the game's own objects and do not go through the service).
-// Unless stated otherwise (presence and the notification queue are local and succeed), Result returns RES_FAIL; bool returns false; event pointers get a SystemEvent that is bound to a kernel event and never fires.
+// Unless stated otherwise (presence, the notification queue and play history are local and succeed), Result returns RES_FAIL; bool returns false; event pointers get a SystemEvent that is bound to a kernel event and never fires.
 #include "hle.h"
 
 // Notification event that never fires (GetSystemEvent-style calls return a pointer; bound on the guest thread on first use)
@@ -42,10 +42,22 @@ HLE_FORCE("_ZN2nn7friends16UpdateFriendInfoEPNS0_6FriendERKNS_7account3UidEPKNS3
 HLE_FORCE("_ZN2nn7friends16UpdateFriendInfoEPNS0_6FriendEPKNS_7account23NetworkServiceAccountIdEi", "friend info update fails (cut)",
           Result, h_fr_UpdateFriendInfoNoUid, void *f, const void *ids, int n) { (void)f; (void)ids; (void)n; return RES_FAIL; }
 HLE_FORCE("_ZN2nn7friends6Friend6UpdateEv", "friend info update fails (cut)", Result, h_fr_FriendUpdate, void *self) { (void)self; return RES_FAIL; }
-HLE_FORCE("_ZN2nn7friends14AddPlayHistoryERKNS0_26PlayHistoryRegistrationKeyERKNS0_15InAppScreenNameES6_", "play history is not registered (cut)",
-          Result, h_fr_AddPlayHistory, const void *k, const void *a, const void *b) { (void)k; (void)a; (void)b; return RES_FAIL; }
-HLE_FORCE("_ZN2nn7friends29GetPlayHistoryRegistrationKeyEPNS0_26PlayHistoryRegistrationKeyERKNS_7account3UidEb", "play history key unavailable (cut)",
-          Result, h_fr_GetPHKey, void *k, const void *uid, int local) { (void)k; (void)uid; (void)local; return RES_FAIL; }
+// Play history: the key is made here, as the friends daemon makes it, and needs no connection. Pia asks for it while it builds the local player
+// (Animal Crossing: New Horizons main+0x16c698, local play) and fails the session with 0x10c08 when it cannot have one, which the game shows as
+// "A communication error has occurred.". Layout (0x40 bytes, as Ryujinx writes it): u16 type 0x101, u8 key index, u8 0, u8 local, 11 reserved,
+// the user's UID, then a 32-byte tag over the first 0x20 bytes (the daemon's is an HMAC with its own key; only the daemon reads it, so a digest serves).
+// Adding a peer's key succeeds and keeps nothing: there is no play history list to show it in.
+static void ph_key(uint8_t k[0x40], const void *uid, int local) {
+    memset(k, 0, 0x40); k[0] = 0x01; k[1] = 0x01; k[4] = local ? 1 : 0;
+    if (uid) memcpy(k + 0x10, uid, 16);
+    uint64_t h = 0xcbf29ce484222325ull;   // FNV-1a, stretched to 32 bytes
+    for (int i = 0; i < 0x20; i++) { h ^= k[i]; h *= 0x100000001b3ull; }
+    for (int i = 0; i < 4; i++) { h ^= (uint64_t)i; h *= 0x100000001b3ull; memcpy(k + 0x20 + 8 * i, &h, 8); }
+}
+HLE_FORCE("_ZN2nn7friends14AddPlayHistoryERKNS0_26PlayHistoryRegistrationKeyERKNS0_15InAppScreenNameES6_", "play history: accepted, not kept",
+          Result, h_fr_AddPlayHistory, const void *k, const void *a, const void *b) { (void)k; (void)a; (void)b; return RES_OK; }
+HLE_FORCE("_ZN2nn7friends29GetPlayHistoryRegistrationKeyEPNS0_26PlayHistoryRegistrationKeyERKNS_7account3UidEb", "play history key made locally",
+          Result, h_fr_GetPHKey, void *k, const void *uid, int local) { if (!k) return RES_FAIL; ph_key(k, uid, local); return RES_OK; }
 // The form without a Uid (SDK 20; Super Nintendo Entertainment System – Nintendo Classics 6.0.0 asks first thing in nnMain, main+0xc608): the SDK's own opens the friends service and
 // aborts with 0xe15 when it cannot; cut the same way as the Uid form
 HLE_FORCE("_ZN2nn7friends29GetPlayHistoryRegistrationKeyEPNS0_26PlayHistoryRegistrationKeyEb", "play history key unavailable (cut)",
