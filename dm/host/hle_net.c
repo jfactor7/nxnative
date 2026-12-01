@@ -164,9 +164,16 @@ static int sk_addr_read(const void *a, unsigned n, uint32_t *addr, uint16_t *por
     if (b[1] != 2 || (b[0] && b[0] != 16)) return sk_error(SK_EINVAL);
     *port = (uint16_t)((unsigned)b[2] << 8 | b[3]);
     *addr = (uint32_t)b[4] << 24 | (uint32_t)b[5] << 16 | (uint32_t)b[6] << 8 | b[7];
-    if (*addr && (*addr >> 24) != 127) return sk_fail();
     return 0;
 }
+// The link (hle_net.h): loopback stays in this process; the link's subnet, its broadcast and 255.255.255.255 go to the link while it is up; anything else is
+// unreachable (ENETDOWN), as with no link. All with g_efd_m held.
+static dm_net_link g_link;
+static int g_link_up;
+static int sk_loop(uint32_t a) { return (a >> 24) == 127; }
+static int sk_link_dest_locked(uint32_t a) { return g_link_up && (a == 0xffffffff || (a & g_link.mask) == (g_link.addr & g_link.mask)); }
+static int sk_link_bcast_locked(uint32_t a) { return g_link_up && (a == 0xffffffff || a == (g_link.addr | ~g_link.mask)); }
+static int sk_own_locked(uint32_t a) { return !a || sk_loop(a) || (g_link_up && a == g_link.addr); }   // an address a bind may take
 static int sk_addr_write(void *a, unsigned *n, uint32_t addr, uint16_t port) {
     if (!a) return 0;
     if (!n) return sk_error(SK_EINVAL);
@@ -194,7 +201,9 @@ static int sk_bind_locked(int fd, uint32_t addr, uint16_t port) {
 int dm_sk_bind(int fd, const void *a, unsigned n) {
     if (sk_net(fd)) return dm_net_bind(fd, a, n);
     uint32_t addr; uint16_t port; if (sk_addr_read(a, n, &addr, &port)) return -1;
-    dm_host_mutex_lock(&g_efd_m); int r = sk_udp_locked(fd) ? sk_bind_locked(fd, addr, port) : sk_error(SK_EBADF); pthread_mutex_unlock(&g_efd_m); return r;
+    dm_host_mutex_lock(&g_efd_m);
+    int r = !sk_udp_locked(fd) ? sk_error(SK_EBADF) : !sk_own_locked(addr) ? sk_fail() : sk_bind_locked(fd, addr, port);
+    pthread_mutex_unlock(&g_efd_m); return r;
 }
 int dm_sk_connect(int fd, const void *a, unsigned n) {
     if (sk_net(fd)) return dm_net_connect(fd, a, n);
@@ -203,6 +212,7 @@ int dm_sk_connect(int fd, const void *a, unsigned n) {
     if (!disconnect && !port) return sk_error(SK_EINVAL);
     dm_host_mutex_lock(&g_efd_m); int r = 0;
     if (!sk_udp_locked(fd)) r = sk_error(SK_EBADF);
+    else if (!disconnect && addr && !sk_loop(addr) && !sk_link_dest_locked(addr)) r = sk_fail();
     else if (!g_efd[fd].port && sk_bind_locked(fd, 0, 0)) r = -1;
     else { g_efd[fd].connected = !disconnect; g_efd[fd].peer_addr = addr ? addr : 0x7f000001; g_efd[fd].peer_port = port; }
     pthread_mutex_unlock(&g_efd_m); return r;
@@ -277,37 +287,70 @@ int dm_sk_getopt(int fd, int level, int option, void *value, unsigned *size) {
     }
     pthread_mutex_unlock(&g_efd_m); return r;
 }
+// One datagram into a socket's queue. 1 when queued; 0 when the queue is full: UDP drops it and the sender still succeeds, as it has no delivery acknowledgement;
+// -1 when no memory (ENOBUFS).
+static int sk_queue_locked(int i, uint32_t src, uint16_t sport, const void *data, size_t n) {
+    if (g_efd[i].packets >= SK_PACKET_MAX || n > (size_t)g_efd[i].rcvbuf || g_efd[i].queued > (size_t)g_efd[i].rcvbuf - n) return 0;
+    sk_packet *p = malloc(sizeof *p + n);
+    if (!p) return -1;
+    p->next = NULL; p->addr = src; p->port = sport; p->size = n; if (n) memcpy(p->data, data, n);
+    if (g_efd[i].tail) g_efd[i].tail->next = p; else g_efd[i].head = p;
+    g_efd[i].tail = p; g_efd[i].queued += n; g_efd[i].packets++; pthread_cond_broadcast(&g_efd_c); return 1;
+}
+// A unicast datagram goes to the most specific socket bound to its port (a connected one, then one bound to the address, then one bound to any); a broadcast to
+// every socket on the port bound to any, to the link's address or to that broadcast address, as FreeBSD's udp_input does. A connected socket takes only its
+// peer's. The number queued, or -1 (ENOBUFS).
+static int sk_deliver_locked(uint32_t src, uint16_t sport, uint32_t dst, uint16_t dport, const void *data, size_t n, int bcast) {
+    int target = -1, specificity = -1, queued = 0;
+    for (int i = 0; i < EFD_MAX; i++) {
+        if (!sk_udp_locked(i) || g_efd[i].shut_read || g_efd[i].port != dport) continue;
+        uint32_t b = g_efd[i].addr;
+        if (b && b != dst && !(bcast && b == g_link.addr)) continue;
+        if (g_efd[i].connected && (g_efd[i].peer_addr != src || g_efd[i].peer_port != sport)) continue;
+        if (bcast) { int r = sk_queue_locked(i, src, sport, data, n); if (r < 0) return -1; queued += r; continue; }
+        int score = (b != 0) + 2 * g_efd[i].connected;
+        if (score > specificity) { target = i; specificity = score; }
+    }
+    return target >= 0 ? sk_queue_locked(target, src, sport, data, n) : queued;
+}
 long dm_sk_sendto(int fd, const void *data, unsigned long n, int flags, const void *a, unsigned al) {
     if (sk_net(fd)) return dm_net_send(fd, data, n, flags, a, al);
     if ((!data && n) || n > SK_UDP_MAX) return sk_error(n > SK_UDP_MAX ? SK_EMSGSIZE : SK_EINVAL);
     if (flags & ~(SK_MSG_DONTWAIT | 4 | 0x20000)) return sk_error(SK_EOPNOTSUPP);
     uint32_t addr = 0; uint16_t port = 0; if (a && sk_addr_read(a, al, &addr, &port)) return -1;
-    dm_host_mutex_lock(&g_efd_m); long r = -1;
+    dm_host_mutex_lock(&g_efd_m); long r = -1; dm_net_link out = {0}; uint32_t src = 0; uint16_t sport = 0;
     if (!sk_udp_locked(fd)) { t_skerr = SK_EBADF; goto done; }
     if (g_efd[fd].shut_write) { t_skerr = 32; goto done; }
     if (!a) { if (!g_efd[fd].connected) { t_skerr = 39; goto done; } addr = g_efd[fd].peer_addr; port = g_efd[fd].peer_port; }
     if (!port) { t_skerr = SK_EINVAL; goto done; }
     if (!addr) addr = 0x7f000001;
+    int link = !sk_loop(addr), bcast = link && sk_link_bcast_locked(addr);
+    if (link && !sk_link_dest_locked(addr)) { t_skerr = SK_ENETDOWN; goto done; }
+    if (bcast && !g_efd[fd].broadcast) { t_skerr = 13; goto done; }   // EACCES: FreeBSD sends to a broadcast address only with SO_BROADCAST
     if (!g_efd[fd].port && sk_bind_locked(fd, 0, 0)) goto done;
-    uint32_t src = g_efd[fd].addr ? g_efd[fd].addr : 0x7f000001;
-    int target = -1, specificity = -1;
-    for (int i = 0; i < EFD_MAX; i++) if (sk_udp_locked(i) && !g_efd[i].shut_read && g_efd[i].port == port && (!g_efd[i].addr || g_efd[i].addr == addr)) {
-        if (g_efd[i].connected && (g_efd[i].peer_addr != src || g_efd[i].peer_port != g_efd[fd].port)) continue;
-        int score = (g_efd[i].addr != 0) + 2 * g_efd[i].connected;
-        if (score > specificity) { target = i; specificity = score; }
-    }
-    if (target >= 0) { int i = target;
-        // UDP drops a datagram when the receive queue is full; the sender still succeeds, as it has no delivery acknowledgement.
-        if (g_efd[i].packets < SK_PACKET_MAX && n <= (size_t)g_efd[i].rcvbuf && g_efd[i].queued <= (size_t)g_efd[i].rcvbuf - n) {
-            sk_packet *p = malloc(sizeof *p + n);
-            if (!p) { t_skerr = 55; goto done; }   // ENOBUFS
-            p->next = NULL; p->addr = src; p->port = g_efd[fd].port; p->size = n; if (n) memcpy(p->data, data, n);
-            if (g_efd[i].tail) g_efd[i].tail->next = p; else g_efd[i].head = p;
-            g_efd[i].tail = p; g_efd[i].queued += n; g_efd[i].packets++; pthread_cond_broadcast(&g_efd_c);
-        }
-    }
+    src = g_efd[fd].addr ? g_efd[fd].addr : link ? g_link.addr : 0x7f000001; sport = g_efd[fd].port;
+    // Loopback and this node's own link address stay here. A broadcast also comes back to this node's own sockets, as FreeBSD loops it back on a simplex
+    // interface; it and a unicast to a peer leave through the link, after the lock is released (the link's receive side takes it to deliver).
+    if (!link || bcast || addr == g_link.addr) { if (sk_deliver_locked(src, sport, addr, port, data, n, bcast) < 0) { t_skerr = 55; goto done; } }
+    if (link && addr != g_link.addr) out = g_link;
     r = (long)n;
 done:
+    pthread_mutex_unlock(&g_efd_m);
+    if (r >= 0 && out.send) { int e = out.send(out.ctx, src, sport, addr, port, data, n); if (e) { t_skerr = e; r = -1; } }
+    return r;
+}
+int dm_net_link_up(const dm_net_link *link) {
+    dm_host_mutex_lock(&g_efd_m); int r = -1;
+    if (!g_link_up && link && link->send) { g_link = *link; g_link_up = 1; r = 0; }
+    pthread_mutex_unlock(&g_efd_m); return r;
+}
+void dm_net_link_down(void) {
+    dm_host_mutex_lock(&g_efd_m); g_link_up = 0; pthread_mutex_unlock(&g_efd_m);
+}
+int dm_net_deliver(uint32_t src, uint16_t sport, uint32_t dst, uint16_t dport, const void *data, size_t n) {
+    if ((!data && n) || n > SK_UDP_MAX) return -1;
+    dm_host_mutex_lock(&g_efd_m); int r = -1;
+    if (g_link_up && (dst == g_link.addr || sk_link_bcast_locked(dst))) r = sk_deliver_locked(src, sport, dst, dport, data, n, dst != g_link.addr) > 0 ? 0 : -1;
     pthread_mutex_unlock(&g_efd_m); return r;
 }
 long dm_sk_read(int fd, void *data, unsigned long size) {
