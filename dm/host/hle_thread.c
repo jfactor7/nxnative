@@ -1534,12 +1534,16 @@ int hle_get_transfer_memory(uint32_t handle, hle_transfer_memory *memory) {
 // CreateSystemEvent(inter-process=true), and the SDK creates the kernel event through SVC 0x45; the write-end handle is recorded, after which any thread (including the host audio thread) can signal it.
 // The binding table (g_se) sits with the handle table at the top: CloseHandle unbinds through it
 void hle_bind_system_event(void *ev, int autoclear) {      // Must be called on a guest thread (it has to execute SDK code)
-    pthread_mutex_lock(&g_se_lock); uint32_t wh = se_find(ev); pthread_mutex_unlock(&g_se_lock);
-    if (wh) return;
     if (!pthread_getspecific(g_keythr)) die("hle_bind_system_event must be called on a guest thread");
     static uint32_t (*create)(void *, int, int); static uint32_t (*getw)(const void *);
     if (!create) { create = guest_sym("_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb");
                    getw = guest_sym("_ZN2nn2os30GetWritableHandleOfSystemEventEPKNS0_15SystemEventTypeE"); }
+    pthread_mutex_lock(&g_se_lock); uint32_t wh = se_find(ev); pthread_mutex_unlock(&g_se_lock);
+    // A binding is live while the guest's event still holds its write end. A game may free the memory of an event it never destroyed and build a new one there (the console
+    // leaks the old handles): Animal Crossing's Pia attaches nn::ldn's state event inside an object it frees and makes again at the same address; the stale binding
+    // skipped the new event, which stayed uninitialized, and the SDK's TryWaitSystemEvent aborted on it. The old kernel event stays open, as on the console.
+    if (wh && getw(ev) == wh) return;
+    if (wh) { pthread_mutex_lock(&g_se_lock); for (int i = 0; i < g_nse; ) if (g_se[i].ev == ev) g_se[i] = g_se[--g_nse]; else i++; pthread_mutex_unlock(&g_se_lock); }
     uint32_t r = create(ev, autoclear, 1);
     if (r) die("CreateSystemEvent failed %#x", r);
     wh = getw(ev);

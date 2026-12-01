@@ -41,6 +41,7 @@ static int test_sleep(const struct timespec *ts, struct timespec *left) {
 #undef nanosleep
 void dm_applet_enter(const char *name) { (void)name; }   // hle_oe.c: the shop stand-ins hold the game out of focus
 void dm_applet_leave(void) {}
+int dm_net_mode(void) { return 0; }   // hle_net.c: DM_NET off (hle_misc.c's pctl answers)
 
 struct dm_flags g_flag;
 module_t *g_mod;
@@ -117,6 +118,14 @@ static void rebind(void) {
     observe = &ev;
     for (int i = 0; i < njobs; i++) run_job(i);
     assert(observed_signal);
+}
+// Pia (Animal Crossing) frees an event it never destroyed and builds a new one in the same memory: the stale binding gives way, the new event is created and signalled
+static void abandoned(void) {
+    test_event ev = {0}; hle_bind_system_event(&ev, 1); test_event old = ev;
+    memset(&ev, 0, sizeof ev); hle_bind_system_event(&ev, 1);
+    assert(ev.wh && ev.wh != old.wh && hle_signal_bound_system_event(&ev) && signalled(&ev));
+    hle_bind_system_event(&ev, 1); assert(g_nse == 1);   // still live: bound once
+    destroy_event(&ev); destroy_event(&old); assert(g_nse == 0);
 }
 static void host_signal(void) {
     test_event ev = {0}; hle_bind_system_event(&ev, 0);
@@ -197,8 +206,8 @@ static void purchased_event(void) {
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     struct rlimit lim = {0, 0}; setrlimit(RLIMIT_CORE, &lim);
-    void (*tests[])(void) = {duplicate, capacity, reuse, rebind, host_signal, copied_read_end, purchased_event, transfer_memory_handles};
-    const char *names[] = {"duplicate vi registration", "rapid vi event replacement", "storage and handle reuse by another service", "vi rebind at reused storage", "host skip and guest lazy binding", "copied read end of a bound event", "offline purchased-item watcher", "typed transfer-memory handles"};
+    void (*tests[])(void) = {duplicate, capacity, reuse, rebind, abandoned, host_signal, copied_read_end, purchased_event, transfer_memory_handles};
+    const char *names[] = {"duplicate vi registration", "rapid vi event replacement", "storage and handle reuse by another service", "vi rebind at reused storage", "storage freed and reused without a destroy", "host skip and guest lazy binding", "copied read end of a bound event", "offline purchased-item watcher", "typed transfer-memory handles"};
     int failed = 0;
     for (unsigned i = 0; i < sizeof tests / sizeof *tests; i++) {
         pid_t pid = fork(); assert(pid >= 0);
