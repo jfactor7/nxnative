@@ -194,6 +194,20 @@ int main(int argc, char **argv) {
     unlink(path);
     snprintf(path, sizeof path, "%s/missing/save", root); child(argv[0], "--unwritable", path);
     rmdir(root);
-    puts("t_account: OK (selection, sessions, concurrent closes, fresh-process persistence)");
+    // DM_UID: user 1 takes it (high word first in the text), the others count up from it; the default UIDs are then unknown. Malformed or zero keeps the default.
+    {
+        uint64_t b[2];
+        assert(dm_uid_parse("0123456789abcdef00000000000000a0", b) == 0 && b[1] == UINT64_C(0x0123456789abcdef) && b[0] == 0xa0);
+        assert(dm_uid_parse("0123456789abcdef", b) && dm_uid_parse("0123456789abcdeg00000000000000a0", b) && dm_uid_parse("00000000000000000000000000000000", b));
+        assert(dm_uid_parse("0123456789abcdefffffffffffffffff", b));   // user 8's low word would wrap
+        setenv("DM_UID", "0123456789ABCDEF00000000000000a0", 1);
+        Uid u1 = user_uid(0), u3 = user_uid(2);
+        assert(u1.v[0] == 0xa0 && u1.v[1] == UINT64_C(0x0123456789abcdef) && u3.v[0] == 0xa2);
+        assert(dm_uid_user(&u1) == 0 && dm_uid_user(&u3) == 2 && dm_uid_user(&k_uid) == -1);
+        setenv("DM_UID", "not a uid", 1);
+        Uid d = user_uid(0); assert(!memcmp(&d, &k_uid, 16) && dm_uid_user(&k_uid) == 0);
+        unsetenv("DM_UID");
+    }
+    puts("t_account: OK (selection, sessions, concurrent closes, fresh-process persistence, DM_UID)");
     return 0;
 }

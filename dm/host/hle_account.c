@@ -3,12 +3,18 @@
 #include "hle.h"
 #include "front.h"
 #include "account_users.h"
+#include <stdatomic.h>
 
 typedef struct { uint64_t v[2]; } Uid;
 typedef struct { uint64_t v[3]; } UserHandle;
 _Static_assert(sizeof(Uid) == 16 && sizeof(UserHandle) == 24, "account ABI");
-static const Uid k_uid = {{DM_UID0, DM_UID1}};
-static Uid user_uid(int i) { return (Uid){{DM_UID0 + (uint64_t)i, DM_UID1}}; }
+__attribute__((unused)) static const Uid k_uid = {{DM_UID0, DM_UID1}};   // the default UID of user 1 (tests); the running UID is user_uid(0), which DM_UID can change
+static Uid user_uid(int i) {
+    static _Atomic int warned;
+    const char *e = getenv("DM_UID"); uint64_t b[2];
+    if (e && dm_uid_parse(e, b) && !atomic_exchange(&warned, 1)) LOG("[RED] account: DM_UID=%s is not 32 hex digits (or is zero); the default UID stays", e);
+    dm_uid_base(b); return (Uid){{b[0] + (uint64_t)i, b[1]}};
+}
 #define RES_ACC_CANCELED (124u | 1u << 9)
 
 // The SDK's third handle word owns a session. Give each open a unique token:
@@ -89,7 +95,7 @@ static Result select_user(Uid *out, const uint8_t *settings, int creator) {
     // qualification is required and the game forbids unqualified users.
     if (settings && settings[0x81] && !settings[0x84]) return RES_FAIL;
     if (!creator && settings && settings[0x80] && !settings[0x83] && !excluded &&
-        !(users & (users - 1)) && !settings[0x81]) { *out = k_uid; return RES_OK; }
+        !(users & (users - 1)) && !settings[0x81]) { *out = user_uid(0); return RES_OK; }
     int fresh = -1;
     for (int i = 1; i < DM_USERS; i++) if (!((users | excluded) & (1u << i))) { fresh = i; break; }
     front_user choices[DM_USERS]; int n = 0;
@@ -141,9 +147,9 @@ HLE_FORCE("_ZN2nn7account13PushOpenUsersEv", "snapshot current open users for th
     g_pushed_users = opened_users();
     pthread_mutex_unlock(&g_account_lock);
 }
-HLE_FORCE("_ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE", "open a session for the launch user (returns bool)", unsigned, h_acc_TryOpenPre, UserHandle *h) { return open_user(h, &k_uid) == RES_OK; }
+HLE_FORCE("_ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE", "open a session for the launch user (returns bool)", unsigned, h_acc_TryOpenPre, UserHandle *h) { Uid u = user_uid(0); return open_user(h, &u) == RES_OK; }
 // SDK 6 uses the Result; newer SDKs ignore it. Preserve that shared ABI.
-HLE_FORCE("_ZN2nn7account19OpenPreselectedUserEPNS0_10UserHandleE", "open a session for the launch user", Result, h_acc_OpenPre, UserHandle *h) { return open_user(h, &k_uid); }
+HLE_FORCE("_ZN2nn7account19OpenPreselectedUserEPNS0_10UserHandleE", "open a session for the launch user", Result, h_acc_OpenPre, UserHandle *h) { Uid u = user_uid(0); return open_user(h, &u); }
 HLE_FORCE("_ZN2nn7account17GetLastOpenedUserEPNS0_3UidE", "the most recently opened user (the launch user initially)", Result, h_acc_LastOpened, Uid *out) {
     pthread_mutex_lock(&g_account_lock); *out = user_uid(g_last_user); pthread_mutex_unlock(&g_account_lock); return RES_OK;
 }
