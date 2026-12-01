@@ -20,9 +20,9 @@ void crash_set_trap_hook(int (*fn)(ucontext_t *uc));
 #if !TARGET_OS_IPHONE
 // Syntax module:offset[@x0 offset]. Put a brk at the guest address; on hit print x0..x3 (and the readable strings they point to) and a backtrace, then execute the original instruction from a trampoline slot and jump back.
 // The trampoline borrows x16: place probes only at function entries or at points where x16 is dead; the original instruction must not be PC-relative (adr/adrp/b/bl/ldr literal/cbz...).
-#define MAX_PROBE 16
+#define MAX_PROBE 4096   // DM_PROBE_FILE lists can trap every function of a library; each probe takes 32 bytes of g_slots
 typedef void (*probe_fn)(ucontext_t *uc);
-static struct { uint64_t at; uint32_t *slot; unsigned hits, seen; char name[40]; long dump, dpost; probe_fn fn; int freg; long foff; uint64_t fval; int hreg; } g_probe[MAX_PROBE];   // dpost: @*xN+off+dpost
+static struct { uint64_t at; uint32_t *slot; unsigned hits, seen, disarmed, deferred, bt; char name[40]; long dump, dpost; probe_fn fn; int freg; long foff; uint64_t fval; int hreg; } g_probe[MAX_PROBE];   // dpost: @*xN+off+dpost
 
 // !xN: treat xN as a sead::ExpHeap and print its free and used blocks (block size at block +0x18, alignment pad at +0x12). Settings (docs/agents/05-debugging.md):
 // DM_PROBE_HEAP=<name>,<start>,<size>,<free list>,<used list> layout by sead version (hex; node offset at list +0x14), default SMBW 0,28,30,b0,c8 (no name), BotW 28,38,40,e0,f8;
@@ -107,6 +107,28 @@ static void probe_dump_once(void) {
     fwrite(m->base + strtoull(o, 0, 16), 1, strtoull(n, 0, 16), fp); fclose(fp);
     LOG("probe dump %s+%s length %s → %s", mod, o, n, f ? f : def);
 }
+static int g_probe_brief, g_probe_defer;
+// A probe that has printed DM_PROBE_LIMIT hits puts its instruction back, so a wide list costs nothing on hot functions once they have been seen. The code page is written
+// through a writable alias (as the watch does): making the page itself writable would take execute away from threads running on it. A thread already stopped on the brk
+// still finds its probe and resumes in the slot
+static int code_write(uint64_t at, uint32_t in) {   // One instruction into running code, through a writable alias of its page
+    uint64_t pg = at & ~0x3FFFull; mach_vm_address_t al = 0; vm_prot_t cur, max; int ok = 0;
+    if (mach_vm_remap(mach_task_self(), &al, 0x4000, 0, VM_FLAGS_ANYWHERE, mach_task_self(), pg, FALSE, &cur, &max, VM_INHERIT_NONE) != KERN_SUCCESS) return 0;
+    if (mach_vm_protect(mach_task_self(), al, 0x4000, FALSE, VM_PROT_READ | VM_PROT_WRITE) == KERN_SUCCESS) {
+        __atomic_store_n((uint32_t *)(al + (at - pg)), in, __ATOMIC_SEQ_CST); sys_icache_invalidate((void *)at, 4); ok = 1;
+    }
+    mach_vm_deallocate(mach_task_self(), al, 0x4000);
+    return ok;
+}
+static void probe_disarm(int i) { if (!g_probe[i].disarmed && code_write(g_probe[i].at, g_probe[i].slot[0])) g_probe[i].disarmed = 1; }
+// DM_PROBE_ARM=ldn: the DM_PROBE_FILE probes are placed only when the game first opens local wireless (dm_probe_arm, from hle_ldn.c), so code that also runs before
+// then has not used up its DM_PROBE_LIMIT hits
+static _Atomic int g_probe_armed;
+void dm_probe_arm(const char *why) {
+    if (atomic_exchange(&g_probe_armed, 1)) return;
+    int n = 0; for (int i = 0; i < g_nprobe; i++) if (g_probe[i].deferred && code_write(g_probe[i].at, 0xD43E0000)) { g_probe[i].deferred = 0; n++; }
+    if (n) LOG("probes armed: %d (%s)", n, why);
+}
 static int probe_hit(ucontext_t *uc) {   // Registered by probe_install with the SIGTRAP branch of crash.c
     uint64_t pc = uc->uc_mcontext->__ss.__pc;
     for (int i = 0; i < g_nprobe; i++) if (g_probe[i].at == pc) {
@@ -114,6 +136,7 @@ static int probe_hit(ucontext_t *uc) {   // Registered by probe_install with the
         uint64_t frame = dm_guest_frame();
         if (g_probe_every && frame >= g_probe_frame_first && frame <= g_probe_frame_last && ++g_probe[i].seen % g_probe_every) { uc->uc_mcontext->__ss.__pc = (uint64_t)g_probe[i].slot; return 1; }
         if (frame < g_probe_frame_first || frame > g_probe_frame_last || (g_probe_limit && g_probe[i].hits >= g_probe_limit)) {
+            if (g_probe_limit && g_probe[i].hits >= g_probe_limit) probe_disarm(i);
             uc->uc_mcontext->__ss.__pc = (uint64_t)g_probe[i].slot; return 1;
         }
         if (g_probe[i].freg >= 0) {   // ?xN=value / ?[xN+offset]=value: pass through silently when it does not match
@@ -126,6 +149,19 @@ static int probe_hit(ucontext_t *uc) {   // Registered by probe_install with the
             if (!strstr(nm, g_hw.want)) { uc->uc_mcontext->__ss.__pc = (uint64_t)g_probe[i].slot; return 1; }
         }
         probe_dump_once();
+        if (g_probe_brief) {   // DM_PROBE_BRIEF=1: one short line per hit (wide probe lists), no backtrace
+            extern uint64_t g_t0_ns; uint64_t now_ns(void); uint32_t thr_cur_handle(void); _STRUCT_ARM_THREAD_STATE64 *ss = &uc->uc_mcontext->__ss;
+            module_t *lm = module_of((void *)ss->__lr); ++g_probe[i].hits;
+            fprintf(stderr, "[dm] PROBE %s #%u [%.4fs] F=%llu T=%x x0=%#llx x1=%#llx x2=%#llx x3=%#llx lr=%s+%#llx\n", g_probe[i].name, g_probe[i].hits, (now_ns() - g_t0_ns) / 1e9,
+                    (unsigned long long)frame, thr_cur_handle(), ss->__x[0], ss->__x[1], ss->__x[2], ss->__x[3], lm ? lm->name : "?", lm ? ss->__lr - (uint64_t)lm->base : ss->__lr);
+            if (g_probe[i].dump >= 0) {   // @xN+offset: 16 bytes there, as in the full form
+                uint8_t b[16]; vm_size_t got = 0; uint64_t at = ss->__x[(g_probe[i].dump >> 25) & 31] + (g_probe[i].dump & 0xffffff);
+                if (!vm_read_overwrite(mach_task_self(), at, 16, (vm_address_t)b, &got) && got == 16) { fprintf(stderr, "[dm]   @%#llx=", (unsigned long long)at); for (int k = 0; k < 16; k++) fprintf(stderr, "%02x", b[k]); fputc('\n', stderr); }
+            }
+            if (g_probe[i].bt) dm_backtrace(ss->__fp);
+            if (g_probe_limit && g_probe[i].hits >= g_probe_limit) probe_disarm(i);
+            ss->__pc = (uint64_t)g_probe[i].slot; return 1;
+        }
         flockfile(stderr);   // One block per hit when threads hit at once
         { extern uint64_t g_t0_ns; uint64_t now_ns(void); uint32_t thr_cur_handle(void); ++g_probe[i].hits; fprintf(stderr, "[dm] PROBE %s #%u [%.4fs] F=%llu T=%x", g_probe[i].name, g_probe_every ? g_probe[i].seen : g_probe[i].hits, (now_ns() - g_t0_ns) / 1e9, (unsigned long long)frame, thr_cur_handle()); }
         for (int r = 0; r < 8; r++) { uint64_t v = uc->uc_mcontext->__ss.__x[r]; fprintf(stderr, " x%d=%#llx", r, v); probe_str(v); }
@@ -157,24 +193,35 @@ static int probe_hit(ucontext_t *uc) {   // Registered by probe_install with the
     return 0;
 }
 static uint32_t *g_slots; static int g_slots_sealed;
-static void probe_add(module_t *m, uint64_t off, long dump, probe_fn fn) {
+static int probe_add(module_t *m, uint64_t off, long dump, probe_fn fn) {   // 0 when the probe could not be placed
     if (g_nprobe >= MAX_PROBE) die("too many probes");
-    if (!g_slots) g_slots = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (!g_slots) g_slots = mmap(NULL, MAX_PROBE * 32, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     uint64_t at = (uint64_t)m->base + off;
     uint32_t *w = (uint32_t *)at, *sl = g_slots + g_nprobe * 8;
-    sl[0] = *w;                                  // Original instruction
+    // The slot runs the instruction elsewhere, so a PC-relative one (branches, adr/adrp, literal loads, as the rewriter may leave at a function's start) cannot be displaced
+    uint32_t in = *w;
+    if ((in & 0x7C000000) == 0x14000000 || (in & 0xFF000010) == 0x54000000 || (in & 0x7E000000) == 0x34000000 || (in & 0x7E000000) == 0x36000000 ||
+        (in & 0x1F000000) == 0x10000000 || (in & 0x3B000000) == 0x18000000 || in == 0xD43E0000) {
+        LOG("[RED] probe %s+%#llx skipped: its instruction %08x is PC-relative or already a probe", m->name, (unsigned long long)off, in); return 0;
+    }
+    sl[0] = in;                                  // Original instruction
+    int defer = g_probe_defer;
     sl[1] = 0x58000050;                          // ldr x16, #8
     sl[2] = 0xD61F0200;                          // br x16
     *(uint64_t *)(sl + 3) = at + 4;
     uint64_t pg = at & ~0x3FFFull;
-    if (mprotect((void *)pg, 0x4000, PROT_READ | PROT_WRITE)) die("probe mprotect");
-    *w = 0xD43E0000;                             // brk #0xf000
-    mprotect((void *)pg, 0x4000, PROT_READ | PROT_EXEC);
-    sys_icache_invalidate(w, 4);
+    if (!defer) {
+        if (mprotect((void *)pg, 0x4000, PROT_READ | PROT_WRITE)) die("probe mprotect");
+        *w = 0xD43E0000;                             // brk #0xf000
+        mprotect((void *)pg, 0x4000, PROT_READ | PROT_EXEC);
+        sys_icache_invalidate(w, 4);
+    }
     g_probe[g_nprobe].at = at; g_probe[g_nprobe].slot = sl; g_probe[g_nprobe].dump = dump; g_probe[g_nprobe].fn = fn; g_probe[g_nprobe].freg = -1; g_probe[g_nprobe].hreg = -1;
     snprintf(g_probe[g_nprobe].name, sizeof g_probe[0].name, "%s+%#llx", m->name, off);
-    LOG("probe %s (original instruction %08x)", g_probe[g_nprobe].name, sl[0]);
+    if (!g_probe_brief) LOG("probe %s (original instruction %08x)", g_probe[g_nprobe].name, sl[0]);
+    g_probe[g_nprobe].deferred = defer;
     g_nprobe++;
+    return 1;
 }
 
 // DM_PROBE_WATCH=<address>[+<length>] (hex guest address, length 8 by default): who writes these bytes, without a debugger. Their host page is write-protected for good once it is writable,
@@ -409,10 +456,21 @@ void probe_install(void) {
     const char *limit = getenv("DM_PROBE_LIMIT");
     if (limit) g_probe_limit = (unsigned)strtoul(limit, NULL, 10);
     if ((limit = getenv("DM_PROBE_EVERY"))) g_probe_every = (unsigned)strtoul(limit, NULL, 10);
-    const char *e = getenv("DM_PROBE");
-    if (e) {
-        char spec[512]; strlcpy(spec, e, sizeof spec);
-        for (char *t = strtok(spec, ","); t; t = strtok(NULL, ",")) {
+    g_probe_brief = getenv("DM_PROBE_BRIEF") && atoi(getenv("DM_PROBE_BRIEF"));
+    // DM_PROBE_FILE=<path>: more probes, in the DM_PROBE format, separated by commas or newlines (lists too long for the environment)
+    char *spec = NULL; size_t sn = 0; FILE *pf = NULL; const char *pfn = getenv("DM_PROBE_FILE");
+    { const char *e = getenv("DM_PROBE"); FILE *ms = open_memstream(&spec, &sn);
+      if (e) fputs(e, ms);
+      // ";" marks where the file's probes start: with DM_PROBE_ARM they wait for dm_probe_arm
+      if (pfn && (pf = fopen(pfn, "r"))) { int ch; fputs(",;,", ms); while ((ch = fgetc(pf)) != EOF) fputc(ch == '\n' || ch == '\r' ? ',' : ch, ms); fclose(pf); }
+      else if (pfn) LOG("[RED] DM_PROBE_FILE %s: cannot read", pfn);
+      fclose(ms); }
+    if (spec && *spec) {
+        char *save = NULL;
+        for (char *t = strtok_r(spec, ",", &save); t; t = strtok_r(NULL, ",", &save)) {
+            while (*t == ' ') t++;
+            if (!*t) continue;
+            if (!strcmp(t, ";")) { g_probe_defer = getenv("DM_PROBE_ARM") != NULL; continue; }
             char *c = strchr(t, ':'); if (!c) die("DM_PROBE format: module:offset");
             *c = 0; module_t *m = NULL;
             for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, t)) m = &g_mod[i];
@@ -427,7 +485,8 @@ void probe_install(void) {
                 if (deref && *e3 == '+') post = strtol(e3 + 1, 0, 16);
             }
             char *qm = strchr(c + 1, '?'), *bang = strchr(c + 1, '!');
-            probe_add(m, strtoull(c + 1, 0, 16), dump, NULL);
+            if (!probe_add(m, strtoull(c + 1, 0, 16), dump, NULL)) continue;
+            g_probe[g_nprobe - 1].bt = strchr(c + 1, '^') != NULL;   // module:offset^ also prints a backtrace in DM_PROBE_BRIEF mode
             g_probe[g_nprobe - 1].dpost = post;
             if (bang && bang[1] == 'x') { g_probe[g_nprobe - 1].hreg = (int)strtol(bang + 2, 0, 10) & 31; probe_heapcfg(); }
             if (qm) {   // Filter: ?x0=706c400000 or ?[x0+38]=781548 (hex)
@@ -441,7 +500,8 @@ void probe_install(void) {
             }
         }
     }
-    if (g_slots && !g_slots_sealed) { mprotect(g_slots, 0x4000, PROT_READ | PROT_EXEC); sys_icache_invalidate(g_slots, 0x4000); g_slots_sealed = 1; }
+    free(spec);
+    if (g_slots && !g_slots_sealed) { mprotect(g_slots, MAX_PROBE * 32, PROT_READ | PROT_EXEC); sys_icache_invalidate(g_slots, MAX_PROBE * 32); g_slots_sealed = 1; }
     watch_install();
 #endif
 }
